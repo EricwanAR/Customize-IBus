@@ -15,7 +15,8 @@
         "lint": "eslint .",
         "postinstall": "husky init",
         "prepare": "husky",
-        "test": "lint-staged && eslint . --fix"
+        "test": "lint-staged && eslint . --fix",
+        "test:replay": "gjs -m tests/indicator-replay.js"
     },
     "lint-staged": {
         "**/*.{js,jsx,ts,tsx,json,css,scss,md,html}": [
