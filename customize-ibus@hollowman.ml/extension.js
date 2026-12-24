@@ -10,6 +10,7 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 import IBus from 'gi://IBus';
 import Pango from 'gi://Pango';
@@ -1554,14 +1555,21 @@ const IBusInputSourceIndicator = GObject.registerClass(
             this.font_style = '';
             this.opacity_style = '';
             this.visible = false;
+            this._panelService = null;
             this._justSwitchedWindow = false;
             this.style_class = 'candidate-popup-boxpointer';
             this._dummyCursor = new Clutter.Actor({opacity: 0});
-            Main.layoutManager.uiGroup.add_child(this._dummyCursor);
-            Main.layoutManager.addTopChrome(this);
+            const inputPanelGroup = global.compositor.get_input_panel_group?.();
+            if (inputPanelGroup?.get_parent() === Main.layoutManager.uiGroup) {
+                inputPanelGroup.add_child(this._dummyCursor);
+                inputPanelGroup.add_child(this);
+            } else {
+                Main.layoutManager.uiGroup.add_child(this._dummyCursor);
+                Main.layoutManager.addTopChrome(this);
+            }
             let box = new St.BoxLayout({
                 style_class: 'candidate-popup-content',
-                vertical: true,
+                orientation: Clutter.Orientation.VERTICAL,
             });
             this.bin.set_child(box);
             this._inputIndicatorLabel = new St.Label({
@@ -1576,9 +1584,23 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 this._child_opacity.push(candidate_child[i].get_opacity());
             }
 
+            if (Clutter.ScrollController) {
+                this._scrollController = new Clutter.ScrollController({
+                    flags:
+                        Clutter.ScrollControllerFlags.DISCRETE |
+                        Clutter.ScrollControllerFlags.SCROLL_VERTICAL,
+                });
+                this._scrollControllerID = this._scrollController.connect(
+                    'scroll',
+                    (_controller, _sprite, _source, _dx, dy) => {
+                        if (this.use_scroll && dy !== 0) _activateInputMode();
+                    }
+                );
+                this.add_action(this._scrollController);
+            }
+
             this._bindSettings();
 
-            this._panelService = null;
             this._overviewHiddenID = Main.overview.connect(
                 'hidden',
                 this._onWindowChanged.bind(this)
@@ -1593,28 +1615,76 @@ const IBusInputSourceIndicator = GObject.registerClass(
             );
         }
 
+        _disconnectPanelService(disconnectSignals = true) {
+            const panelService = this._panelService;
+            this._panelService = null;
+            for (const prop of [
+                '_panelServiceDestroyID',
+                '_setCursorLocationID',
+                '_setCursorLocationRelativeID',
+                '_focusOutID',
+                '_updatePropertyID',
+                '_registerPropertyID',
+            ]) {
+                if (disconnectSignals && this[prop] && panelService)
+                    panelService.disconnect(this[prop]);
+                this[prop] = 0;
+            }
+        }
+
         _connectPanelService(panelService) {
+            this._disconnectPanelService(true);
+            if (this._currentSourceChangedID) {
+                InputSourceManager.disconnect(this._currentSourceChangedID);
+                this._currentSourceChangedID = 0;
+            }
             this._panelService = panelService;
             if (!panelService) return;
 
+            this._panelServiceDestroyID = panelService.connect(
+                'destroy',
+                () => {
+                    if (this._panelService !== panelService) return;
+                    this._disconnectPanelService(false);
+                }
+            );
             this._setCursorLocationID = panelService.connect(
                 'set-cursor-location',
-                (ps, x, y, w, h) => {
-                    this._setDummyCursorGeometry(x, y, w, h);
+                (_ps, x, y, w, h) => {
+                    const focusWindow = global.display.focus_window;
+                    let rect = new Mtk.Rectangle({x, y, width: w, height: h});
+                    if (!global.stage.key_focus && focusWindow)
+                        rect = focusWindow.protocol_to_stage_rect(rect);
+                    this._setDummyCursorGeometry(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height
+                    );
                 }
             );
             try {
                 this._setCursorLocationRelativeID = panelService.connect(
                     'set-cursor-location-relative',
-                    (ps, x, y, w, h) => {
-                        if (!global.display.focus_window) return;
-                        let window =
-                            global.display.focus_window.get_compositor_private();
+                    (_ps, x, y, w, h) => {
+                        const focusWindow = global.display.focus_window;
+                        if (!focusWindow) return;
+                        const windowActor =
+                            focusWindow.get_compositor_private();
+                        if (!windowActor) return;
+                        let rect = new Mtk.Rectangle({
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                        });
+                        rect = focusWindow.protocol_to_stage_rect(rect);
+                        const scale = windowActor.get_resource_scale();
                         this._setDummyCursorGeometry(
-                            window.x + x,
-                            window.y + y,
-                            w,
-                            h
+                            windowActor.x + rect.x / scale,
+                            windowActor.y + rect.y / scale,
+                            rect.width / scale,
+                            rect.height / scale
                         );
                     }
                 );
@@ -1667,7 +1737,11 @@ const IBusInputSourceIndicator = GObject.registerClass(
             // The on-screen keyboard is expected to be above any entries,
             // so just above the keyboard gets us to the right layer.
             const {keyboardBox} = Main.layoutManager;
-            this.get_parent().set_child_above_sibling(this, keyboardBox);
+            const parent = this.get_parent();
+            if (parent && keyboardBox?.get_parent() === parent) {
+                parent.set_child_above_sibling(this._dummyCursor, keyboardBox);
+                parent.set_child_above_sibling(this, this._dummyCursor);
+            }
             if (this.enableAutoHide)
                 this._lastTimeOut = GLib.timeout_add_seconds(
                     GLib.PRIORITY_DEFAULT,
@@ -1768,13 +1842,23 @@ const IBusInputSourceIndicator = GObject.registerClass(
             this.ignoreSingleModeIME = inputindsingle;
         }
 
+        _updateReactive() {
+            this.reactive = Boolean(
+                this._buttonRightPressID ||
+                this.use_scroll ||
+                this.enableLeftClick
+            );
+        }
+
         // Enable right click to close indicator
         set inputindrigc(inputindrigc) {
+            if (this._buttonRightPressID)
+                (this.disconnect(this._buttonRightPressID),
+                    (this._buttonRightPressID = 0));
             if (inputindrigc) {
-                this.reactive = true;
                 this._buttonRightPressID = this.connect(
                     'button-press-event',
-                    (actor, event) => {
+                    (_actor, event) => {
                         if (_eventHasButton(event, SECONDARY_BUTTON)) {
                             this.close(
                                 BoxPointer.PopupAnimation[this.animation]
@@ -1782,20 +1866,20 @@ const IBusInputSourceIndicator = GObject.registerClass(
                         }
                     }
                 );
-            } else {
-                if (this._buttonRightPressID)
-                    (this.disconnect(this._buttonRightPressID),
-                        (this._buttonRightPressID = 0));
             }
+            this._updateReactive();
         }
 
         // Enable scroll to switch input source
         set inputindscroll(inputindscroll) {
             this.use_scroll = inputindscroll;
+            if (this._scrollController)
+                this._scrollController.enabled = Boolean(inputindscroll);
+            this._updateReactive();
         }
 
         vfunc_scroll_event(event) {
-            if (this.use_scroll)
+            if (!this._scrollController && this.use_scroll)
                 switch (event.get_scroll_direction()) {
                     case Clutter.ScrollDirection.UP:
                     case Clutter.ScrollDirection.DOWN:
@@ -1865,10 +1949,10 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 } else {
                     this._use_move();
                 }
+            this._updateReactive();
         }
 
         _use_switch() {
-            this.reactive = true;
             this._buttonPressID = this.connect(
                 'button-press-event',
                 (actor, event) => {
@@ -1879,7 +1963,6 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _use_move() {
-            this.reactive = true;
             this._buttonPressID = this.connect(
                 'button-press-event',
                 (actor, event) => {
@@ -2125,26 +2208,23 @@ const IBusInputSourceIndicator = GObject.registerClass(
         _destroy_indicator() {
             this.close(BoxPointer.PopupAnimation[this.animation]);
             this._destroy_lclick();
+            if (this._scrollController) {
+                if (this._scrollControllerID) {
+                    this._scrollController.disconnect(this._scrollControllerID);
+                    this._scrollControllerID = 0;
+                }
+                this.remove_action(this._scrollController);
+                this._scrollController = null;
+            }
             if (this._buttonRightPressID)
                 (this.disconnect(this._buttonRightPressID),
                     (this._buttonRightPressID = 0));
-            if (this._setCursorLocationID)
-                (this._panelService.disconnect(this._setCursorLocationID),
-                    (this._setCursorLocationID = 0));
-            if (this._setCursorLocationRelativeID)
-                (this._panelService.disconnect(
-                    this._setCursorLocationRelativeID
-                ),
-                    (this._setCursorLocationRelativeID = 0));
-            if (this._focusOutID)
-                (this._panelService.disconnect(this._focusOutID),
-                    (this._focusOutID = 0));
-            if (this._updatePropertyID)
-                (this._panelService.disconnect(this._updatePropertyID),
-                    (this._updatePropertyID = 0));
-            if (this._registerPropertyID)
-                (this._panelService.disconnect(this._registerPropertyID),
-                    (this._registerPropertyID = 0));
+            if (this._themeContextChangedID && this._themeContext) {
+                this._themeContext.disconnect(this._themeContextChangedID);
+                this._themeContextChangedID = 0;
+                this._themeContext = null;
+            }
+            this._disconnectPanelService(true);
             if (this._currentSourceChangedID)
                 (InputSourceManager.disconnect(this._currentSourceChangedID),
                     (this._currentSourceChangedID = 0));
@@ -2169,11 +2249,14 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 (Main.overview.disconnect(this._overviewHiddenID),
                     (this._overviewHiddenID = 0));
             this._destroy_indicator();
-            // _dummyCursor is parented to uiGroup rather than to this actor,
-            // so it has to be destroyed explicitly.
+            // Hide synchronously before actor disposal so BoxPointer restores
+            // compositor unredirection across both GS <= 50 and GS 51+.
+            this.hide();
+            // _dummyCursor is parented to inputPanelGroup/uiGroup rather than
+            // to this actor, so it has to be destroyed explicitly.
             if (this._dummyCursor)
                 (this._dummyCursor.destroy(), (this._dummyCursor = null));
-            // Drops the indicator from the top chrome; children such as
+            // Drops the indicator from its parent container; children such as
             // _inputIndicatorLabel are destroyed along with it.
             super.destroy();
         }
